@@ -44,6 +44,12 @@ Notification-service keeps its own contact book, filled from events:
 
 ## Delivery and retries
 
-Messages are sent inside the event handler. If the provider fails, the handler throws, the event
-is not acknowledged and is retried (see README). Each `notifications` row is keyed by
-`(event_id, template, recipient)` so a retried event never sends a duplicate message.
+Messages are sent inside the event handler, one `notifications` row per channel, keyed by
+`(event_id, template, channel, recipient)` so a replayed event never sends a message twice.
+
+A provider failure does **not** fail the event: rolling back would also forget the channels that
+did go out, and the retry would send those twice. The failed row is recorded with its error and
+`notifications:retry` resends it every 5 minutes, up to 5 attempts.
+
+`order_cancelled` goes to the buyer only for `expired` and `payment_failed`; they cancelled the
+other ones themselves or saw the error at checkout.

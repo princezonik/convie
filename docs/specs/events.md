@@ -108,20 +108,21 @@ Vendor-side amounts (`subtotal`, `shipping`, `commission`, `vendor_net`) are in 
 
 ### `order.cancelled`
 ```json
-{ "order_id": 301, "buyer_id": 12, "reason": "payment_failed",
+{ "order_id": 301, "number": "CNV-7K2Q9X", "buyer_id": 12, "reason": "payment_failed",
   "items": [ { "product_id": 88, "quantity": 2 } ] }
 ```
-`reason` is `payment_failed`, `expired` or `buyer_cancelled`. Product-service returns the stock.
+`reason` is `payment_failed`, `expired`, `buyer_cancelled` or `payment_unavailable` (no gateway
+could start the payment). Product-service releases the stock reserved under `number`.
 
 ### `order.shipped`
 ```json
-{ "order_id": 301, "sub_order_id": 511, "buyer_id": 12, "vendor_id": 4,
+{ "order_id": 301, "number": "CNV-7K2Q9X", "sub_order_id": 511, "buyer_id": 12, "vendor_id": 4,
   "carrier": "GIG Logistics", "tracking_number": "GIG123456" }
 ```
 
 ### `order.delivered`
 ```json
-{ "order_id": 301, "sub_order_id": 511, "buyer_id": 12, "vendor_id": 4,
+{ "order_id": 301, "number": "CNV-7K2Q9X", "sub_order_id": 511, "buyer_id": 12, "vendor_id": 4,
   "delivered_at": "2026-12-08T09:00:00Z", "auto_confirmed": false,
   "product_ids": [88] }
 ```
@@ -140,7 +141,7 @@ Published only after payment-service re-queried the gateway and matched amount a
 
 ### `payment.refunded`
 ```json
-{ "refund_id": 17, "reference": "pay_9f2c…", "order_id": 301, "sub_order_id": 511,
+{ "refund_id": 17, "reference": "pay_9f2c…", "order_id": 301, "order_number": "CNV-7K2Q9X", "sub_order_id": 511,
   "buyer_id": 12, "vendor_id": 4,
   "amount_minor": 3092, "currency": "GBP",
   "vendor_currency": "NGN", "vendor_amount_minor": 4900000, "commission_reversed_minor": 400000,
@@ -151,7 +152,7 @@ for the refund and are echoed here so payout-service can reverse the ledger exac
 
 ### `transfer.succeeded` / `transfer.failed`
 ```json
-{ "reference": "trf_51ab…", "payout_id": 22, "gateway": "paystack", "reason": null }
+{ "reference": "trf_51ab…", "payout_id": 22, "vendor_id": 4, "gateway": "paystack", "reason": null }
 ```
 
 ### `payout.paid` / `payout.failed`
