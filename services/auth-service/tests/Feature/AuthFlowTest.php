@@ -203,6 +203,15 @@ class AuthFlowTest extends TestCase
         $this->assertTrue(User::first()->hasRole('admin'));
     }
 
+    public function test_create_user_command(): void
+    {
+        $this->artisan('user:create', ['email' => 'ops@example.com', 'name' => 'Ops', 'password' => 'secret-pass', '--role' => ['admin'], '--verified' => true])->assertSuccessful();
+        $this->artisan('user:create', ['email' => 'ops@example.com', 'name' => 'Ops', 'password' => 'x'])->assertFailed();
+
+        $user = User::first();
+        $this->assertSame([['admin', 'buyer'], true], [$user->roles, $user->email_verified]);
+    }
+
     public function test_tokens_expire_when_configured(): void
     {
         config(['sanctum.expiration' => 60]);

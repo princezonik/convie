@@ -1,180 +1,493 @@
+# Convie development stack. See README.md "Running locally" and docs/specs/README.md.
+#
+#   http://localhost:8000        web frontend and public API (/api/...)
+#   http://localhost:8025        Mailpit: every email the services send
+#
+# Each service has a php-fpm container (HTTP) and, except admin, a worker
+# container running `php artisan platform:work` (outbox, events, scheduler).
+
+x-service-env: &service-env
+  INTERNAL_GATEWAY_URL: http://nginx:8080
+  INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:?Run scripts/dev-setup.sh first}
+  FRONTEND_URL: ${FRONTEND_URL:-http://localhost:8000}
+  DB_CONNECTION: mysql
+  DB_HOST: mysql
+  DB_PORT: 3306
+  REDIS_CLIENT: phpredis
+  REDIS_HOST: redis
+  CACHE_STORE: redis
+  SESSION_DRIVER: array
+  QUEUE_CONNECTION: sync
+  EVENTS_TRANSPORT: redis
+  EVENTS_REDIS_HOST: redis
+  MAIL_MAILER: smtp
+  MAIL_HOST: mailpit
+  MAIL_PORT: 1025
+  MAIL_FROM_ADDRESS: hello@convie.local
+  MAIL_FROM_NAME: Convie
+  LOG_CHANNEL: stderr
+
 services:
 
-  convie:
-    build:
-      context: .
-      dockerfile: docker/php/Dockerfile
-
-    container_name: convie
-
-    working_dir: /var/www
-
-    volumes:
-      - ./convie:/var/www
-
-    networks:
-      - laravel
-
   nginx:
-    image: nginx:latest
-
-    container_name: laravel_nginx
-
+    image: nginx:1.27
+    container_name: nginx
     ports:
       - "8000:80"
-
     volumes:
       - ./convie:/var/www
-      - ./services/auth-service:/var/www/auth-service
-      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf
-
+      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
       - convie
       - auth
       - user
       - product
+      - vendor
+      - cart
+      - order
+      - payment
+      - payout
+      - notification
+      - admin
+      - review
+    networks: [convie]
 
-    networks:
-      - laravel
+  convie:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+    container_name: convie
+    working_dir: /var/www
+    volumes:
+      - ./convie:/var/www
+    environment:
+      INTERNAL_GATEWAY_URL: http://nginx:8080
+      PUBLIC_API_URL: http://nginx
+      DB_CONNECTION: mysql
+      DB_HOST: mysql
+      DB_DATABASE: convie
+      DB_USERNAME: convie
+      DB_PASSWORD: convie
+      SESSION_DRIVER: file
+    networks: [convie]
 
   mysql:
     image: mysql:8.4
-
-    container_name: laravel_mysql
-
+    container_name: mysql
     restart: unless-stopped
-
     environment:
-      MYSQL_DATABASE: convie
       MYSQL_ROOT_PASSWORD: root
-      MYSQL_USER: convie
-      MYSQL_PASSWORD: password
-
     ports:
       - "3306:3306"
-
     volumes:
       - mysql_data:/var/lib/mysql
-
-    networks:
-      - laravel
+      - ./docker/mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-proot"]
+      interval: 5s
+      retries: 20
+    networks: [convie]
 
   redis:
-    image: redis:latest
-
-    container_name: laravel_redis
-
+    image: redis:7.4
+    container_name: redis
     ports:
       - "6379:6379"
-
-    networks:
-      - laravel
-
-  auth_mysql:
-    image: mysql:8.4
-
-    container_name: auth_mysql
-
-    restart: unless-stopped
-
-    environment:
-      MYSQL_DATABASE: auth
-      MYSQL_ROOT_PASSWORD: root
-      MYSQL_USER: auth
-      MYSQL_PASSWORD: auth
-
-    ports:
-      - "3307:3306"
-
     volumes:
-      - auth_mysql_data:/var/lib/mysql
+      - redis_data:/data
+    command: ["redis-server", "--appendonly", "yes"]
+    networks: [convie]
 
-    networks:
-      - laravel
+  mailpit:
+    image: axllent/mailpit:v1.21
+    container_name: mailpit
+    ports:
+      - "8025:8025"
+    networks: [convie]
 
   auth:
-    build:
+    build: &auth-build
       context: ./services/auth-service
-      dockerfile: Dockerfile
-
+    image: convie/auth-service
     container_name: auth_service
-
     working_dir: /var/www
-
     volumes:
       - ./services/auth-service:/var/www
-
+    environment: &auth-env
+      <<: *service-env
+      SERVICE_NAME: auth
+      DB_DATABASE: auth
+      DB_USERNAME: auth
+      DB_PASSWORD: auth
     depends_on:
-      - auth_mysql
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [convie]
 
-    networks:
-      - laravel
+  auth_worker:
+    build: *auth-build
+    image: convie/auth-service
+    container_name: auth_worker
+    working_dir: /var/www
+    command: ["php", "artisan", "platform:work"]
+    restart: unless-stopped
+    volumes:
+      - ./services/auth-service:/var/www
+    environment: *auth-env
+    depends_on:
+      - auth
+    networks: [convie]
 
   user:
-    build:
+    build: &user-build
       context: ./services/user-service
-      dockerfile: Dockerfile
+    image: convie/user-service
     container_name: user_service
     working_dir: /var/www
     volumes:
       - ./services/user-service:/var/www
+    environment: &user-env
+      <<: *service-env
+      SERVICE_NAME: user
+      DB_DATABASE: user
+      DB_USERNAME: user
+      DB_PASSWORD: user
     depends_on:
-      - user_mysql
-    networks:
-      - laravel
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [convie]
 
-  user_mysql:
-    image: mysql:8.4
-    container_name: user_mysql
+  user_worker:
+    build: *user-build
+    image: convie/user-service
+    container_name: user_worker
+    working_dir: /var/www
+    command: ["php", "artisan", "platform:work"]
     restart: unless-stopped
-    environment:
-      MYSQL_DATABASE: user
-      MYSQL_USER: user
-      MYSQL_PASSWORD: user
-      MYSQL_ROOT_PASSWORD: root
-    ports:
-      - "3308:3306"
     volumes:
-      - user_mysql_data:/var/lib/mysql
-    networks:
-      - laravel
+      - ./services/user-service:/var/www
+    environment: *user-env
+    depends_on:
+      - user
+    networks: [convie]
 
   product:
-    build:
+    build: &product-build
       context: ./services/product-service
-      dockerfile: Dockerfile
+    image: convie/product-service
     container_name: product_service
     working_dir: /var/www
     volumes:
       - ./services/product-service:/var/www
+    environment: &product-env
+      <<: *service-env
+      SERVICE_NAME: product
+      DB_DATABASE: product
+      DB_USERNAME: product
+      DB_PASSWORD: product
     depends_on:
-      - product_mysql
-    networks:
-      - laravel
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [convie]
 
-  product_mysql:
-    image: mysql:8.4
-    container_name: product_mysql
+  product_worker:
+    build: *product-build
+    image: convie/product-service
+    container_name: product_worker
+    working_dir: /var/www
+    command: ["php", "artisan", "platform:work"]
     restart: unless-stopped
-    environment:
-      MYSQL_DATABASE: product
-      MYSQL_USER: product
-      MYSQL_PASSWORD: product
-      MYSQL_ROOT_PASSWORD: root
-    ports:
-      - "3309:3306"
     volumes:
-      - product_mysql_data:/var/lib/mysql
-    networks:
-      - laravel
+      - ./services/product-service:/var/www
+    environment: *product-env
+    depends_on:
+      - product
+    networks: [convie]
 
+  vendor:
+    build: &vendor-build
+      context: ./services/vendor-service
+    image: convie/vendor-service
+    container_name: vendor_service
+    working_dir: /var/www
+    volumes:
+      - ./services/vendor-service:/var/www
+    environment: &vendor-env
+      <<: *service-env
+      SERVICE_NAME: vendor
+      DB_DATABASE: vendor
+      DB_USERNAME: vendor
+      DB_PASSWORD: vendor
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [convie]
+
+  vendor_worker:
+    build: *vendor-build
+    image: convie/vendor-service
+    container_name: vendor_worker
+    working_dir: /var/www
+    command: ["php", "artisan", "platform:work"]
+    restart: unless-stopped
+    volumes:
+      - ./services/vendor-service:/var/www
+    environment: *vendor-env
+    depends_on:
+      - vendor
+    networks: [convie]
+
+  cart:
+    build: &cart-build
+      context: ./services/cart-service
+    image: convie/cart-service
+    container_name: cart_service
+    working_dir: /var/www
+    volumes:
+      - ./services/cart-service:/var/www
+    environment: &cart-env
+      <<: *service-env
+      SERVICE_NAME: cart
+      DB_DATABASE: cart
+      DB_USERNAME: cart
+      DB_PASSWORD: cart
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [convie]
+
+  cart_worker:
+    build: *cart-build
+    image: convie/cart-service
+    container_name: cart_worker
+    working_dir: /var/www
+    command: ["php", "artisan", "platform:work"]
+    restart: unless-stopped
+    volumes:
+      - ./services/cart-service:/var/www
+    environment: *cart-env
+    depends_on:
+      - cart
+    networks: [convie]
+
+  order:
+    build: &order-build
+      context: ./services/order-service
+    image: convie/order-service
+    container_name: order_service
+    working_dir: /var/www
+    volumes:
+      - ./services/order-service:/var/www
+    environment: &order-env
+      <<: *service-env
+      SERVICE_NAME: order
+      DB_DATABASE: order
+      DB_USERNAME: order
+      DB_PASSWORD: order
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [convie]
+
+  order_worker:
+    build: *order-build
+    image: convie/order-service
+    container_name: order_worker
+    working_dir: /var/www
+    command: ["php", "artisan", "platform:work"]
+    restart: unless-stopped
+    volumes:
+      - ./services/order-service:/var/www
+    environment: *order-env
+    depends_on:
+      - order
+    networks: [convie]
+
+  payment:
+    build: &payment-build
+      context: ./services/payment-service
+    image: convie/payment-service
+    container_name: payment_service
+    working_dir: /var/www
+    volumes:
+      - ./services/payment-service:/var/www
+    environment: &payment-env
+      <<: *service-env
+      SERVICE_NAME: payment
+      DB_DATABASE: payment
+      DB_USERNAME: payment
+      DB_PASSWORD: payment
+      PAYMENT_GATEWAY_OVERRIDE: ${PAYMENT_GATEWAY_OVERRIDE:-fake}
+      PUBLIC_API_URL: ${FRONTEND_URL:-http://localhost:8000}
+      PAYSTACK_SECRET_KEY: ${PAYSTACK_SECRET_KEY:-}
+      FLUTTERWAVE_SECRET_KEY: ${FLUTTERWAVE_SECRET_KEY:-}
+      FLUTTERWAVE_WEBHOOK_HASH: ${FLUTTERWAVE_WEBHOOK_HASH:-}
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [convie]
+
+  payment_worker:
+    build: *payment-build
+    image: convie/payment-service
+    container_name: payment_worker
+    working_dir: /var/www
+    command: ["php", "artisan", "platform:work"]
+    restart: unless-stopped
+    volumes:
+      - ./services/payment-service:/var/www
+    environment: *payment-env
+    depends_on:
+      - payment
+    networks: [convie]
+
+  payout:
+    build: &payout-build
+      context: ./services/payout-service
+    image: convie/payout-service
+    container_name: payout_service
+    working_dir: /var/www
+    volumes:
+      - ./services/payout-service:/var/www
+    environment: &payout-env
+      <<: *service-env
+      SERVICE_NAME: payout
+      DB_DATABASE: payout
+      DB_USERNAME: payout
+      DB_PASSWORD: payout
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [convie]
+
+  payout_worker:
+    build: *payout-build
+    image: convie/payout-service
+    container_name: payout_worker
+    working_dir: /var/www
+    command: ["php", "artisan", "platform:work"]
+    restart: unless-stopped
+    volumes:
+      - ./services/payout-service:/var/www
+    environment: *payout-env
+    depends_on:
+      - payout
+    networks: [convie]
+
+  notification:
+    build: &notification-build
+      context: ./services/notification-service
+    image: convie/notification-service
+    container_name: notification_service
+    working_dir: /var/www
+    volumes:
+      - ./services/notification-service:/var/www
+    environment: &notification-env
+      <<: *service-env
+      SERVICE_NAME: notification
+      DB_DATABASE: notification
+      DB_USERNAME: notification
+      DB_PASSWORD: notification
+      OPS_EMAIL: ${OPS_EMAIL:-ops@convie.local}
+      SMS_DRIVER: ${SMS_DRIVER:-log}
+      TERMII_API_KEY: ${TERMII_API_KEY:-}
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [convie]
+
+  notification_worker:
+    build: *notification-build
+    image: convie/notification-service
+    container_name: notification_worker
+    working_dir: /var/www
+    command: ["php", "artisan", "platform:work"]
+    restart: unless-stopped
+    volumes:
+      - ./services/notification-service:/var/www
+    environment: *notification-env
+    depends_on:
+      - notification
+    networks: [convie]
+
+  admin:
+    build: &admin-build
+      context: ./services/admin-service
+    image: convie/admin-service
+    container_name: admin_service
+    working_dir: /var/www
+    volumes:
+      - ./services/admin-service:/var/www
+    environment: &admin-env
+      <<: *service-env
+      SERVICE_NAME: admin
+      DB_DATABASE: admin
+      DB_USERNAME: admin
+      DB_PASSWORD: admin
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [convie]
+
+  review:
+    build: &review-build
+      context: ./services/review-service
+    image: convie/review-service
+    container_name: review_service
+    working_dir: /var/www
+    volumes:
+      - ./services/review-service:/var/www
+    environment: &review-env
+      <<: *service-env
+      SERVICE_NAME: review
+      DB_DATABASE: review
+      DB_USERNAME: review
+      DB_PASSWORD: review
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks: [convie]
+
+  review_worker:
+    build: *review-build
+    image: convie/review-service
+    container_name: review_worker
+    working_dir: /var/www
+    command: ["php", "artisan", "platform:work"]
+    restart: unless-stopped
+    volumes:
+      - ./services/review-service:/var/www
+    environment: *review-env
+    depends_on:
+      - review
+    networks: [convie]
 
 volumes:
   mysql_data:
-  auth_mysql_data:
-  user_mysql_data:
-  product_mysql_data:
+  redis_data:
 
 networks:
-  laravel:
+  convie:
     driver: bridge
