@@ -137,6 +137,7 @@ class Payments
                 'refund_id' => $refund->id,
                 'reference' => $payment->reference,
                 'order_id' => $payment->order_id,
+                'order_number' => $payment->order_number,
                 'sub_order_id' => $refund->sub_order_id,
                 'buyer_id' => $payment->buyer_id,
                 'vendor_id' => $refund->vendor_id,
