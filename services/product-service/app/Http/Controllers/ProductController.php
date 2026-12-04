@@ -3,130 +3,138 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\StoreProductRequest;
-use App\Http\Requests\UpdateProductRequest;
 use App\Models\Product;
+use App\Models\VendorProjection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class ProductController extends Controller
 {
-    /**
-     * GET /api/products — public, paginated list of active products.
-     * Query: q (search name), min_price, max_price, sort (newest|price_asc|price_desc), per_page (max 100)
-     */
+    /** Public catalogue: visible products with search, filters and sort. */
     public function index(Request $request): JsonResponse
     {
-        $validated = $request->validate([
+        $filters = $request->validate([
             'q' => ['nullable', 'string', 'max:100'],
-            'min_price' => ['nullable', 'numeric', 'min:0'],
-            'max_price' => ['nullable', 'numeric', 'min:0'],
+            'category' => ['nullable', 'string', 'max:40'],
+            'vendor_id' => ['nullable', 'integer'],
+            'min_price' => ['nullable', 'integer', 'min:0'],
+            'max_price' => ['nullable', 'integer', 'min:0'],
             'sort' => ['nullable', 'in:newest,price_asc,price_desc'],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
         ]);
 
-        $query = Product::active();
+        $query = Product::visible()->with('vendor')
+            ->when($filters['q'] ?? null, fn ($q, $term) => $q->where('name', 'like', '%'.addcslashes($term, '%_\\').'%'))
+            ->when($filters['category'] ?? null, fn ($q, $c) => $q->where('category', $c))
+            ->when($filters['vendor_id'] ?? null, fn ($q, $v) => $q->where('vendor_id', $v))
+            ->when(isset($filters['min_price']), fn ($q) => $q->where('price_minor', '>=', $filters['min_price']))
+            ->when(isset($filters['max_price']), fn ($q) => $q->where('price_minor', '<=', $filters['max_price']));
 
-        $this->applyFilters($query, $validated);
+        match ($filters['sort'] ?? 'newest') {
+            'price_asc' => $query->orderBy('price_minor')->orderBy('id'),
+            'price_desc' => $query->orderByDesc('price_minor')->orderBy('id'),
+            default => $query->latest()->orderByDesc('id'),
+        };
 
-        return response()->json(
-            $query->paginate($validated['per_page'] ?? 20)->withQueryString()
-        );
+        $page = $query->paginate($filters['per_page'] ?? 24)->withQueryString();
+        $page->getCollection()->transform(fn (Product $p) => $p->toApi());
+
+        return response()->json($page);
     }
 
-    /**
-     * GET /api/products/mine — the authenticated user's products, including inactive ones.
-     */
+    public function show(int $id): JsonResponse
+    {
+        $product = Product::visible()->with('vendor')->findOrFail($id);
+
+        return response()->json(['data' => $product->toApi()]);
+    }
+
+    public function categories(): JsonResponse
+    {
+        return response()->json(['data' => collect(config('catalog.categories'))
+            ->map(fn ($label, $key) => ['key' => $key, 'label' => $label])->values()]);
+    }
+
+    /** The signed-in vendor's products in every status. */
     public function mine(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
-        ]);
+        $vendor = $this->vendor($request, allowSuspended: true);
 
-        $products = Product::where('user_id', $this->userId($request))
-            ->latest()
-            ->paginate($validated['per_page'] ?? 20)
-            ->withQueryString();
+        $page = Product::where('vendor_id', $vendor->vendor_id)->latest()->paginate(50);
+        $page->getCollection()->transform(fn (Product $p) => $p->toApi());
 
-        return response()->json($products);
-    }
-
-    /**
-     * GET /api/products/{product} — public; inactive products are hidden.
-     */
-    public function show(Product $product): JsonResponse
-    {
-        abort_unless($product->is_active, 404);
-
-        return response()->json(['data' => $product]);
+        return response()->json($page);
     }
 
     public function store(StoreProductRequest $request): JsonResponse
     {
-        $product = Product::create([
-            ...$request->validated(),
-            'user_id' => $this->userId($request),
-        ]);
+        $vendor = $this->vendor($request);
 
-        return response()->json([
-            'message' => 'Product created.',
-            'data' => $product->refresh(),
-        ], 201);
+        $product = new Product($request->validated());
+        $product->vendor_id = $vendor->vendor_id;
+        $product->currency = $vendor->currency;
+
+        if ($this->trusted($vendor)) {
+            $product->status = Product::ACTIVE;
+            $product->approved_at = now();
+        } else {
+            $product->status = Product::PENDING_REVIEW;
+        }
+
+        $product->save();
+
+        $message = $product->status === Product::ACTIVE
+            ? 'Product listed.'
+            : 'Product saved. It goes live once our team approves it, usually within a day.';
+
+        return response()->json(['message' => $message, 'data' => $product->load('vendor')->toApi()], 201);
     }
 
-    public function update(UpdateProductRequest $request, Product $product): JsonResponse
+    public function update(StoreProductRequest $request, int $id): JsonResponse
     {
-        $this->authorizeOwner($request, $product);
+        $product = $this->own($request, $id);
+        $product->fill($request->validated());
 
-        $product->update($request->validated());
+        if ($product->status === Product::REJECTED) {
+            $product->status = Product::PENDING_REVIEW; // fixed: back to the review queue
+            $product->rejection_reason = null;
+        }
 
-        return response()->json([
-            'message' => 'Product updated.',
-            'data' => $product->refresh(),
-        ]);
+        $product->save();
+
+        return response()->json(['message' => 'Product updated.', 'data' => $product->load('vendor')->toApi()]);
     }
 
-    public function destroy(Request $request, Product $product): JsonResponse
+    public function destroy(Request $request, int $id): JsonResponse
     {
-        $this->authorizeOwner($request, $product);
-
-        $product->delete();
+        $this->own($request, $id)->delete();
 
         return response()->json(['message' => 'Product deleted.']);
     }
 
-    private function applyFilters($query, array $filters): void
+    private function vendor(Request $request, bool $allowSuspended = false): VendorProjection
     {
-        if (! empty($filters['q'])) {
-            $term = '%'.addcslashes($filters['q'], '%_\\').'%';
-            $query->where('name', 'like', $term);
-        }
+        $vendor = VendorProjection::where('owner_user_id', $request->user()->id)->first();
 
-        if (isset($filters['min_price'])) {
-            $query->where('price', '>=', $filters['min_price']);
-        }
+        abort_unless($vendor, 403, 'Your vendor account is not approved yet.');
+        abort_if($vendor->status === 'suspended' && ! $allowSuspended, 403, 'Your vendor account is suspended.');
 
-        if (isset($filters['max_price'])) {
-            $query->where('price', '<=', $filters['max_price']);
-        }
-
-        match ($filters['sort'] ?? 'newest') {
-            'price_asc' => $query->orderBy('price')->orderBy('id'),
-            'price_desc' => $query->orderByDesc('price')->orderBy('id'),
-            default => $query->latest()->orderByDesc('id'),
-        };
+        return $vendor;
     }
 
-    private function userId(Request $request): int
+    private function own(Request $request, int $id): Product
     {
-        $id = $request->attributes->get('authenticated_user_id');
+        $vendor = $this->vendor($request);
+        $product = Product::with('vendor')->findOrFail($id);
+        abort_unless($product->vendor_id === $vendor->vendor_id, 403, 'You do not own this product.');
 
-        abort_unless($id, 401, 'Unauthenticated.');
-
-        return (int) $id;
+        return $product;
     }
 
-    private function authorizeOwner(Request $request, Product $product): void
+    /** FR-09: the first N listings of a vendor are reviewed. */
+    private function trusted(VendorProjection $vendor): bool
     {
-        abort_unless($product->isOwnedBy($this->userId($request)), 403, 'You do not own this product.');
+        return Product::withTrashed()->where('vendor_id', $vendor->vendor_id)->whereNotNull('approved_at')->count()
+            >= config('catalog.review_until_approved');
     }
 }

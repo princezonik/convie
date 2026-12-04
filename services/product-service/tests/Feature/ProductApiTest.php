@@ -3,186 +3,158 @@
 namespace Tests\Feature;
 
 use App\Models\Product;
+use App\Models\VendorProjection;
+use App\Platform\Testing\InteractsWithEvents;
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Http\Client\ConnectionException;
-use Illuminate\Http\Client\Request as ClientRequest;
-use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
 class ProductApiTest extends TestCase
 {
-    use RefreshDatabase;
+    use InteractsWithEvents, RefreshDatabase;
 
-    private const VALIDATE_URL = 'http://auth.test/api/internal/auth/validate';
+    private const OWNER = 100;
 
-    protected function setUp(): void
+    private function approveVendor(int $vendorId = 1, int $owner = self::OWNER, string $currency = 'NGN'): void
     {
-        parent::setUp();
-
-        config([
-            'services.auth_service_url' => 'http://auth.test',
-            'services.internal_service_key' => 'test-key',
+        $this->deliverEvent('vendor.approved', [
+            'vendor_id' => $vendorId, 'owner_user_id' => $owner, 'business_name' => "Vendor {$vendorId}",
+            'slug' => "vendor-{$vendorId}", 'country' => 'NG', 'currency' => $currency,
         ]);
     }
 
-    /** Fake auth-service: token "token-{id}" is valid for user {id}. */
-    private function fakeAuthService(): void
+    private function asVendor(int $owner = self::OWNER): static
     {
-        Http::fake(function (ClientRequest $request) {
-            if ($request->header('X-Service-Key')[0] ?? null) {
-                if ($request->header('X-Service-Key')[0] !== 'test-key') {
-                    return Http::response(['message' => 'Unauthorized service.'], 401);
-                }
-            }
-
-            $auth = $request->header('Authorization')[0] ?? '';
-
-            if (preg_match('/^Bearer token-(\d+)$/', $auth, $m)) {
-                return Http::response([
-                    'authenticated' => true,
-                    'user' => ['id' => (int) $m[1], 'name' => 'User '.$m[1], 'email' => "u{$m[1]}@example.com"],
-                ]);
-            }
-
-            return Http::response(['message' => 'Unauthenticated.'], 401);
-        });
+        return $this->actingAsUser($owner, ['buyer', 'vendor_owner']);
     }
 
-    private function asUser(int $id): static
+    private function internal(): static
     {
-        return $this->withToken("token-{$id}");
+        return $this->withHeader('X-Service-Key', 'test-key');
     }
 
-    public function test_index_is_public_and_only_lists_active_products(): void
+    public function test_catalogue_shows_only_active_products_of_approved_vendors(): void
     {
-        Product::factory()->count(2)->create();
-        Product::factory()->inactive()->create();
+        $this->approveVendor(1);
+        $this->approveVendor(2, 200);
+        Product::factory()->count(2)->create(['vendor_id' => 1]);
+        Product::factory()->pending()->create(['vendor_id' => 1]);
+        $hidden = Product::factory()->create(['vendor_id' => 2]);
 
-        $this->getJson('/api/products')
-            ->assertOk()
-            ->assertJsonPath('total', 2)
-            ->assertJsonCount(2, 'data');
+        $this->deliverEvent('vendor.suspended', ['vendor_id' => 2, 'reason' => 'x']);
+
+        $this->getJson('/api/products')->assertOk()->assertJsonPath('total', 2)->assertJsonPath('data.0.vendor.name', 'Vendor 1');
+        $this->getJson("/api/products/{$hidden->id}")->assertNotFound();
+
+        $this->deliverEvent('vendor.reinstated', ['vendor_id' => 2]);
+        $this->getJson("/api/products/{$hidden->id}")->assertOk();
     }
 
-    public function test_index_search_price_filter_and_sort(): void
+    public function test_search_filter_and_sort(): void
     {
-        Product::factory()->create(['name' => 'Ankara Shirt', 'price' => 5000]);
-        Product::factory()->create(['name' => 'Ankara Dress', 'price' => 15000]);
-        Product::factory()->create(['name' => 'Laptop Bag', 'price' => 9000]);
+        $this->approveVendor();
+        Product::factory()->create(['name' => 'Ankara Shirt', 'price_minor' => 500000, 'category' => 'fashion']);
+        Product::factory()->create(['name' => 'Ankara Dress', 'price_minor' => 1500000, 'category' => 'fashion']);
+        Product::factory()->create(['name' => 'Laptop Bag', 'price_minor' => 900000, 'category' => 'crafts']);
 
-        $this->getJson('/api/products?q=ankara&sort=price_desc')
-            ->assertOk()
-            ->assertJsonPath('total', 2)
-            ->assertJsonPath('data.0.name', 'Ankara Dress');
-
-        $this->getJson('/api/products?min_price=6000&max_price=10000')
-            ->assertOk()
-            ->assertJsonPath('total', 1)
-            ->assertJsonPath('data.0.name', 'Laptop Bag');
+        $this->getJson('/api/products?q=ankara&sort=price_desc')->assertJsonPath('total', 2)->assertJsonPath('data.0.name', 'Ankara Dress');
+        $this->getJson('/api/products?min_price=600000&max_price=1000000')->assertJsonPath('total', 1)->assertJsonPath('data.0.name', 'Laptop Bag');
+        $this->getJson('/api/products?category=fashion')->assertJsonPath('total', 2);
+        $this->getJson('/api/products/categories')->assertOk()->assertJsonFragment(['key' => 'fashion']);
     }
 
-    public function test_show_hides_inactive_products(): void
+    public function test_only_approved_vendors_can_list_and_new_vendors_go_to_review(): void
     {
-        $active = Product::factory()->create();
-        $inactive = Product::factory()->inactive()->create();
+        $payload = ['name' => 'Shea Butter 500g', 'category' => 'beauty', 'price_minor' => 250050, 'stock' => 10];
 
-        $this->getJson("/api/products/{$active->id}")->assertOk()->assertJsonPath('data.id', $active->id);
-        $this->getJson("/api/products/{$inactive->id}")->assertNotFound();
-        $this->getJson('/api/products/999999')->assertNotFound();
-    }
+        $this->actingAsUser(self::OWNER)->postJson('/api/products', $payload)->assertForbidden(); // no vendor_owner role
+        $this->asVendor()->postJson('/api/products', $payload)->assertForbidden(); // role but no approved vendor yet
 
-    public function test_create_requires_a_token(): void
-    {
-        $this->fakeAuthService();
-
-        $this->postJson('/api/products', ['name' => 'X', 'price' => 10])->assertUnauthorized();
-        $this->withToken('bogus')->postJson('/api/products', ['name' => 'X', 'price' => 10])->assertUnauthorized();
-
-        Http::assertSentCount(1); // no token => no call to auth-service
-    }
-
-    public function test_authenticated_user_can_create_product_owned_by_them(): void
-    {
-        $this->fakeAuthService();
-
-        $this->asUser(7)->postJson('/api/products', [
-            'name' => 'Shea Butter 500g',
-            'price' => 2500.5,
-            'stock' => 10,
-            'user_id' => 99, // must be ignored
-        ])
+        $this->approveVendor();
+        $this->asVendor()->postJson('/api/products', $payload + ['vendor_id' => 99, 'currency' => 'USD'])
             ->assertCreated()
-            ->assertJsonPath('data.user_id', 7)
-            ->assertJsonPath('data.slug', 'shea-butter-500g')
-            ->assertJsonPath('data.price', '2500.50')
-            ->assertJsonPath('data.currency', 'NGN');
+            ->assertJsonPath('data.status', 'pending_review')
+            ->assertJsonPath('data.vendor_id', 1)
+            ->assertJsonPath('data.currency', 'NGN')
+            ->assertJsonPath('data.slug', 'shea-butter-500g');
 
-        Http::assertSent(fn (ClientRequest $r) => $r->url() === self::VALIDATE_URL
-            && $r->hasHeader('X-Service-Key', 'test-key')
-            && $r->hasHeader('Authorization', 'Bearer token-7'));
+        $this->getJson('/api/products')->assertJsonPath('total', 0);
     }
 
-    public function test_create_validates_input(): void
+    public function test_vendor_with_ten_approved_listings_publishes_directly(): void
     {
-        $this->fakeAuthService();
+        $this->approveVendor();
+        Product::factory()->count(10)->create(['vendor_id' => 1]);
 
-        $this->asUser(1)->postJson('/api/products', ['price' => -1, 'stock' => 'lots'])
-            ->assertUnprocessable()
-            ->assertJsonValidationErrors(['name', 'price', 'stock']);
+        $this->asVendor()->postJson('/api/products', ['name' => 'Eleventh', 'category' => 'crafts', 'price_minor' => 1000])
+            ->assertCreated()->assertJsonPath('data.status', 'active');
     }
 
-    public function test_duplicate_names_get_unique_slugs(): void
+    public function test_moderation_publishes_event_and_rejected_edit_returns_to_review(): void
     {
-        $this->fakeAuthService();
+        $this->approveVendor();
+        $id = $this->asVendor()->postJson('/api/products', ['name' => 'Tote', 'category' => 'crafts', 'price_minor' => 1000])->json('data.id');
 
-        $a = $this->asUser(1)->postJson('/api/products', ['name' => 'Same Name', 'price' => 1])->json('data.slug');
-        $b = $this->asUser(1)->postJson('/api/products', ['name' => 'Same Name', 'price' => 1])->json('data.slug');
+        $this->internal()->postJson("/api/internal/products/{$id}/moderate", ['status' => 'rejected'])->assertUnprocessable();
+        $this->internal()->postJson("/api/internal/products/{$id}/moderate", ['status' => 'rejected', 'reason' => 'Blurry photo'])->assertOk();
+        $this->assertEventPublished('product.moderated', fn ($e) => $e['status'] === 'rejected' && $e['reason'] === 'Blurry photo');
 
-        $this->assertSame('same-name', $a);
-        $this->assertNotSame($a, $b);
+        $this->asVendor()->patchJson("/api/products/{$id}", ['images' => ['https://img.example.com/tote.jpg']])
+            ->assertOk()->assertJsonPath('data.status', 'pending_review');
+
+        $this->internal()->getJson('/api/internal/products?status=pending_review')->assertJsonPath('total', 1);
+        $this->internal()->postJson("/api/internal/products/{$id}/moderate", ['status' => 'active'])->assertOk();
+        $this->getJson("/api/products/{$id}")->assertOk();
     }
 
-    public function test_only_owner_can_update_or_delete(): void
+    public function test_vendors_cannot_touch_each_others_products(): void
     {
-        $this->fakeAuthService();
-        $product = Product::factory()->create(['user_id' => 1, 'price' => 100]);
+        $this->approveVendor(1);
+        $this->approveVendor(2, 200);
+        $product = Product::factory()->create(['vendor_id' => 1]);
 
-        $this->asUser(2)->patchJson("/api/products/{$product->id}", ['price' => 1])->assertForbidden();
-        $this->asUser(2)->deleteJson("/api/products/{$product->id}")->assertForbidden();
-
-        $this->asUser(1)->patchJson("/api/products/{$product->id}", ['price' => 150, 'is_active' => false])
-            ->assertOk()
-            ->assertJsonPath('data.price', '150.00')
-            ->assertJsonPath('data.is_active', false);
-
-        $this->asUser(1)->deleteJson("/api/products/{$product->id}")->assertOk();
+        $this->asVendor(200)->patchJson("/api/products/{$product->id}", ['price_minor' => 5000])->assertForbidden();
+        $this->asVendor(200)->deleteJson("/api/products/{$product->id}")->assertForbidden();
+        $this->asVendor()->deleteJson("/api/products/{$product->id}")->assertOk();
         $this->assertSoftDeleted($product);
-        $this->getJson("/api/products/{$product->id}")->assertNotFound();
     }
 
-    public function test_mine_lists_own_products_including_inactive(): void
+    public function test_lookup_returns_current_snapshot(): void
     {
-        $this->fakeAuthService();
-        Product::factory()->count(2)->create(['user_id' => 5]);
-        Product::factory()->inactive()->create(['user_id' => 5]);
-        Product::factory()->create(['user_id' => 6]);
+        $this->approveVendor();
+        $a = Product::factory()->create(['price_minor' => 1000, 'stock' => 3]);
+        $b = Product::factory()->pending()->create();
 
-        $this->asUser(5)->getJson('/api/products/mine')->assertOk()->assertJsonPath('total', 3);
-        $this->withoutToken()->getJson('/api/products/mine')->assertUnauthorized();
+        $data = collect($this->internal()->postJson('/api/internal/products/lookup', ['ids' => [$a->id, $b->id, 999]])->assertOk()->json('data'))->keyBy('id');
+
+        $this->assertCount(2, $data);
+        $this->assertTrue($data[$a->id]['available']);
+        $this->assertSame('Vendor 1', $data[$a->id]['vendor_name']);
+        $this->assertFalse($data[$b->id]['available']);
     }
 
-    public function test_auth_service_down_returns_503(): void
+    public function test_reservation_is_all_or_nothing_idempotent_and_released_on_cancel(): void
     {
-        Http::fake(fn () => throw new ConnectionException('down'));
+        $this->approveVendor();
+        $a = Product::factory()->create(['stock' => 5]);
+        $b = Product::factory()->create(['stock' => 1]);
 
-        $this->asUser(1)->postJson('/api/products', ['name' => 'X', 'price' => 1])->assertStatus(503);
+        $this->internal()->postJson('/api/internal/products/reserve', [
+            'reservation_key' => 'CNV-1', 'items' => [['product_id' => $a->id, 'quantity' => 2], ['product_id' => $b->id, 'quantity' => 2]],
+        ])->assertStatus(409)->assertJsonPath('short.0.product_id', $b->id);
+        $this->assertSame(5, $a->fresh()->stock);
+
+        $items = [['product_id' => $a->id, 'quantity' => 2], ['product_id' => $b->id, 'quantity' => 1]];
+        $this->internal()->postJson('/api/internal/products/reserve', ['reservation_key' => 'CNV-2', 'items' => $items])->assertOk();
+        $this->internal()->postJson('/api/internal/products/reserve', ['reservation_key' => 'CNV-2', 'items' => $items])->assertOk();
+        $this->assertSame([3, 0], [$a->fresh()->stock, $b->fresh()->stock]);
+
+        $this->deliverEvent('order.cancelled', ['order_id' => 1, 'number' => 'CNV-2', 'reason' => 'expired', 'items' => []]);
+        $this->deliverEvent('order.cancelled', ['order_id' => 1, 'number' => 'CNV-2', 'reason' => 'expired', 'items' => []]);
+        $this->assertSame([5, 1], [$a->fresh()->stock, $b->fresh()->stock]);
     }
 
-    public function test_rejected_service_key_is_a_503_not_a_401(): void
+    public function test_internal_routes_need_the_service_key(): void
     {
-        $this->fakeAuthService();
-        config(['services.internal_service_key' => 'wrong-key']);
-
-        $this->asUser(1)->postJson('/api/products', ['name' => 'X', 'price' => 1])->assertStatus(503);
+        $this->postJson('/api/internal/products/lookup', ['ids' => [1]])->assertUnauthorized();
     }
 }
