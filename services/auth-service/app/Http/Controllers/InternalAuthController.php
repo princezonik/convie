@@ -2,21 +2,34 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\User;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 class InternalAuthController extends Controller
 {
-    public function validateToken(Request $request)
+    public function validateToken(Request $request): JsonResponse
     {
-        $user = $request->user();
+        return response()->json(['authenticated' => true, 'user' => $request->user()->toIdentity()]);
+    }
 
-        return response()->json([
-            'authenticated' => true,
-            'user' => [
-                'id' => $user->id,
-                'name' => $user->name,
-                'email' => $user->email,
-            ],
+    public function show(User $user): JsonResponse
+    {
+        return response()->json(['data' => $user->toIdentity()]);
+    }
+
+    public function roles(Request $request, User $user): JsonResponse
+    {
+        $data = $request->validate([
+            'add' => ['array'],
+            'add.*' => [Rule::in(User::ROLES)],
+            'remove' => ['array'],
+            'remove.*' => [Rule::in(User::ROLES)],
         ]);
+
+        $user->changeRoles($data['add'] ?? [], $data['remove'] ?? []);
+
+        return response()->json(['data' => $user->toIdentity()]);
     }
 }
